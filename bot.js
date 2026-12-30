@@ -95,7 +95,10 @@ function analyze(m15,m5){
  if(!conf){chk(false,'کۆنفێرمەیشن لە M5 / M15 دروست نەبووە');res.state='WAIT_CONFIRM';return res}
  chk(true,'کۆنفێرمەیشن: '+conf.name);res.conf=conf;res.score+=conf.p/2;
  const buf=.25*A15;const inside=tr>0?price<=conf.top+.15*A15:price>=conf.bot-.15*A15;
- const entry=inside?price:(tr>0?conf.top:conf.bot);let sl=tr>0?conf.bot-buf:conf.top+buf;if(Math.abs(entry-sl)<A15)sl=entry-tr*A15;const risk=Math.abs(entry-sl);
+ let entry=inside?price:(tr>0?conf.top:conf.bot);let sl=tr>0?conf.bot-buf:conf.top+buf;if(Math.abs(entry-sl)<A15)sl=entry-tr*A15;
+ /* a LIMIT sits a little in front of the zone so a near miss still fills; SL stays where it was */
+ if(!inside&&api.front){const e=entry+tr*api.front*Math.abs(entry-sl);entry=tr>0?Math.min(e,price):Math.max(e,price)}
+ const risk=Math.abs(entry-sl);
  if(!risk||(tr>0?entry<=sl:entry>=sl)){res.state='WAIT_CONFIRM';return res}
  let tg=[...liquidity(m15,tr,entry),...liquidity(h1,tr,entry)];
  for(const q of all)if(q.dir===-tr){const p=tr>0?q.bot:q.top;if(tr>0?p>entry:p<entry)tg.push(p)}
@@ -116,12 +119,13 @@ function backtest(m15,onDone){const tr=[];let i=1600,busy=0;
    if(r.dir>0?k.h>=r.tp1:k.l<=r.tp1){out=r.rr1;break}}
   if(out!==null){tr.push({t:m15[i].t,dir:r.dir,R:out,risk:Math.abs(r.entry-r.sl),type:type(r.zone)});busy=j+4}else busy=i+16}
  return tr}
-const api={agg,atr,rsi,trend,zones,analyze,backtest,type,liquidity,fast:false};return api})();
+const api={agg,atr,rsi,trend,zones,analyze,backtest,type,liquidity,fast:false,front:0};return api})();
 if(typeof module!=='undefined')module.exports=E;
 
 /* ---------- Telegram bot ---------- */
 const fs=require('fs');
 const PAIRS=['XAU/USD','EUR/USD','GBP/USD','USD/JPY','GBP/JPY']; // جووتەکان لێرە بگۆڕە
+E.front=.25; // پێشخستنی Limit: 0 هیچ · .15 کەم · .25 مامناوەند · .4 زۆر
 E.fast=0; // 0 توند · 1 زیاتر · 2 سکاڵپ
 const {TG_TOKEN,API_KEY,MANUAL}=process.env;
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -134,17 +138,38 @@ async function candles(s){const j=await(await fetch(`https://api.twelvedata.com/
  let st={};try{st=JSON.parse(fs.readFileSync('state.json'))}catch(e){}
  if(!st.chat){const u=(await tg('getUpdates')).reverse().find(x=>x.message&&x.message.chat.type==='private');
   if(!u)throw new Error('سەرەتا لە تێلێگرام نامەیەک بۆ بۆتەکەت بنێرە، پاشان دووبارە Run بکە');st.chat=u.message.chat.id;fs.writeFileSync('state.json',JSON.stringify(st))}
- const send=text=>tg('sendMessage',{chat_id:st.chat,text});
- if(MANUAL==='true')await send('✅ Gold Robot KRD کار دەکات');
+ const send=text=>tg('sendMessage',{chat_id:st.chat,text,parse_mode:'HTML'});
+ const save=()=>fs.writeFileSync('state.json',JSON.stringify(st));
+ const f=p=>p.toFixed(p>500?2:p>20?3:5),head=T=>`<b>${T.s}</b> · ${T.dir>0?'🟢 BUY':'🔴 SELL'}`;
+ const levels=T=>`📍 داخڵبوون: <code>${f(T.entry)}</code>\n🛑 Stop Loss: <code>${f(T.sl)}</code>\n🎯 Profit 1: <code>${f(T.tp1)}</code>\n🏆 Profit 2: <code>${f(T.tp2)}</code>`;
+ const say=(T,title,note,all)=>send(`${title}\n━━━━━━━━━━━━\n${head(T)}\n\n${all?levels(T):`📍 داخڵبوون: <code>${f(T.entry)}</code>`}${note?'\n\n'+note:''}`);
+ /* walk the candles that opened after the last check and report what happened */
+ async function follow(T,c){
+  for(const k of c){if(!['wait','in','tp1'].includes(T.st))break;if(k.t<T.seen)continue;
+   const up=T.dir>0,hit=p=>up?k.h>=p:k.l<=p,back=p=>up?k.l<=p:k.h>=p,was=T.st;
+   if(T.st==='wait'){if(back(T.entry))T.st=back(T.sl)?'sl':'in';else if(hit(T.tp1))T.st='missed';else if(k.t-T.at/1000>14400)T.st='exp'}
+   else if(T.st==='in'){if(back(T.sl))T.st='sl';else if(hit(T.tp2))T.st='tp2';else if(hit(T.tp1))T.st='tp1'}
+   else{if(hit(T.tp2))T.st='tp2';else if(back(T.entry))T.st='be'}
+   if(was!==T.st){const m={in:['🚀 <b>کاتی داخڵبوونە!</b>','نرخ گەیشتە شوێنی داخڵبوون.'],tp1:['🎯 <b>Profit 1 گیرا</b>','SL بهێنە سەر نرخی داخڵبوون.'],tp2:['🏆 <b>Profit 2 گیرا</b>',''],sl:['🛑 <b>Stop Loss لێدرا</b>',''],be:['🤝 <b>لە داخڵبوون داخرا (بێ زەرەر)</b>',''],missed:['💨 <b>هەلەکە لەدەستچوو</b>','ئەگەر Limit ـت داناوە بیسڕەوە.'],exp:['⌛ <b>سیگناڵ بەسەرچوو</b>','ئەگەر Limit ـت داناوە بیسڕەوە.']}[T.st];await say(T,...m)}
+   T.seen=k.t+1}
+  if(!['wait','in','tp1'].includes(T.st))return;
+  const p=c[c.length-1].c,R=Math.abs(T.entry-T.sl);
+  if(T.st==='wait'){if(!T.near&&Math.abs(p-T.entry)<=R){await say(T,'👀 <b>نرخ نزیک بووەوە لە داخڵبوون</b>','ئامادەبە.');T.near=1}}
+  else if(!T.ntp){const to=T.st==='tp1'?T.tp2:T.tp1;if((p-T.entry)/(to-T.entry)>=.8){await say(T,'🎯 <b>نزیکە لە Target</b>','');T.ntp=1}}
+ }
+ if(MANUAL==='true')await send('✅ <b>Gold Robot KRD</b> کار دەکات');
  let failed=0;
  for(const s of PAIRS){try{
    const c=await candles(s);if(!c.length||Date.now()/1000-c[c.length-1].t>3600){console.log(s,'market closed / stale');continue}
+   const old=st[s],T=old&&old.T;
+   if(T){await follow(T,c);save()}
    const r=E.analyze(c,null);console.log(s,r.state);
    if(r.state!=='NOW'&&r.state!=='LIMIT')continue;
-   const old=st[s];if(old&&old.dir===r.dir&&Date.now()-old.at<4*3600e3)continue;
-   const f=p=>p.toFixed(p>500?2:p>20?3:5),side=r.dir>0?'BUY':'SELL';
-   await send(`🔔 ${s} · ${side}${r.state==='LIMIT'?' LIMIT':' ئێستا'}\n\nEntry: ${f(r.entry)}\nStop Loss: ${f(r.sl)}\nProfit 1: ${f(r.tp1)}  (1:${r.rr1.toFixed(1)})\nProfit 2: ${f(r.tp2)}  (1:${r.rr2.toFixed(1)})\nپلەی گونجان: ${Math.min(99,Math.round(r.score))}\n\nنرخی بڕۆکەرەکەت بپشکنە. ئامۆژگاری دارایی نییە.`);
-   st[s]={dir:r.dir,at:Date.now()};fs.writeFileSync('state.json',JSON.stringify(st))
+   if(T&&['wait','in','tp1'].includes(T.st)&&Date.now()-old.at<72*3600e3)continue;
+   if(old&&old.dir===r.dir&&Date.now()-old.at<4*3600e3)continue;
+   const n={s,dir:r.dir,entry:r.entry,sl:r.sl,tp1:r.tp1,tp2:r.tp2,at:Date.now(),seen:c[c.length-1].t+900,st:r.state==='NOW'?'in':'wait'};
+   await say(n,r.state==='NOW'?'🚀 <b>کاتی داخڵبوونە!</b>':'✨ <b>هەلێکی نوێ — Limit دابنێ</b>',`📊 1:${r.rr1.toFixed(1)} / 1:${r.rr2.toFixed(1)} · پلەی گونجان ${Math.min(99,Math.round(r.score))}\n⚠️ نرخی بڕۆکەرەکەت بپشکنە. ئامۆژگاری دارایی نییە.`,true);
+   st[s]={dir:r.dir,at:Date.now(),T:n};save()
   }catch(e){failed++;console.log(s,e.message)}
   await sleep(PAIRS.length>8?8000:500)}
  if(failed===PAIRS.length)process.exit(1);
